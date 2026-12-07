@@ -15,6 +15,9 @@ API de Campo Petrichor (Node 20+ y Express): usuarios y perfiles, ventas y compr
 
 En Railway el servicio entra solo en modo nube (escucha en `0.0.0.0` y confía en los proxies para conocer la IP real del visitante). La descarga diaria del SII (12:00, hora de Chile) y los cobros de suscripciones corren solos mientras el servicio esté encendido.
 
+## Si no puedes entrar con admin
+`ADMIN_PASSWORD` solo se usa la primera vez que se crea la base. Para restablecer la clave: en Railway define `ADMIN_PASSWORD` (mín. 10 caracteres, letras y números) y `ADMIN_RESET=1`, redespliega, entra con `admin` y esa clave (pedirá cambiarla) y **luego borra `ADMIN_RESET`**. El registro muestra «ADMIN_RESET: clave del usuario admin restablecida».
+
 ## Trabajar en local
 ```bash
 cp .env.example .env

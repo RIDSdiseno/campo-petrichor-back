@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getDb, save, newId, dataDir, audit } from './lib/store.js';
-import { hashPassword } from './lib/auth.js';
+import { hashPassword, passwordIssue } from './lib/auth.js';
 import { rutDv, fmtRut, calcMontos, cleanRut } from './lib/validate.js';
 
 const rut = (n) => fmtRut(String(n) + rutDv(String(n)));
@@ -12,6 +12,20 @@ export const DEMO = { usuario: 'demo', clave: 'Demo-Petrichor-2026' };
 
 export function seed() {
   const db = getDb();
+  // Recuperación: con ADMIN_RESET=1 la clave del usuario "admin" pasa a ser ADMIN_PASSWORD (y se reactiva).
+  // Uso: definir ADMIN_RESET=1 en Railway, redesplegar, entrar, y luego BORRAR ADMIN_RESET.
+  if (process.env.ADMIN_RESET === '1') {
+    const adm = db.users.find((u) => u.username === 'admin');
+    const pw = process.env.ADMIN_PASSWORD || '';
+    const issue = passwordIssue(pw);
+    if (!adm) console.log('[inicio] ADMIN_RESET: no existe el usuario admin (se creará con ADMIN_PASSWORD).');
+    else if (issue) console.log(`[inicio] ADMIN_RESET ignorado: ADMIN_PASSWORD no sirve (${issue})`);
+    else {
+      Object.assign(adm, { pass: hashPassword(pw), mustChange: true, active: true });
+      audit({ username: 'sistema' }, 'admin_clave_restablecida', 'ADMIN_RESET=1 al iniciar');
+      console.log('[inicio] ADMIN_RESET: clave del usuario admin restablecida a ADMIN_PASSWORD. Quita ADMIN_RESET de las variables.');
+    }
+  }
   // Usuario de prueba: existe y está activo solo con DEMO_ACCESO=1; si se apaga, queda desactivado.
   const demo = db.users.find((u) => u.username === DEMO.usuario);
   if (process.env.DEMO_ACCESO === '1') {

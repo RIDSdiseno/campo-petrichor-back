@@ -8,7 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let DATA_DIR, FILE, KEY, db;
 
 const empty = () => ({
-  users: [], movs: [], sii: [], siiImports: [], siiResumen: [], contacts: [], rights: [], audit: [],
+  users: [], movs: [], sii: [], siiImports: [], siiResumen: [], contacts: [], rights: [], audit: [], bitacora: [],
   meta: { ipSalt: crypto.randomBytes(16).toString('hex'), created: new Date().toISOString() },
 });
 

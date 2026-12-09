@@ -57,6 +57,7 @@ app.all('/pago/oneclick/retorno', pagoLimit, express.urlencoded({ extended: fals
 app.all('/pago/simulado', pagoLimit, express.urlencoded({ extended: false, limit: '10kb' }), sus.paginaSimulada);
 app.use('/api', rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: 'draft-7', legacyHeaders: false }));
 app.use('/api/sii/import', express.json({ limit: '5mb' }));
+app.use('/api/bitacora/importar', express.json({ limit: '5mb' }));
 app.use('/api', express.json({ limit: '1mb' }));
 app.use('/api', csrfGuard, sessionMiddleware);
 app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
@@ -74,6 +75,7 @@ app.use('/api/movs', (await import('./routes/movs.js')).default);
 const siiMod = await import('./routes/sii.js');
 siiMod.iniciarSyncAutomatica();
 app.use('/api/sii', siiMod.default);
+app.use('/api/bitacora', (await import('./routes/bitacora.js')).default);
 app.use('/api/dashboard', (await import('./routes/dashboard.js')).default);
 app.use('/api/admin', (await import('./routes/admin.js')).default);
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Ruta no encontrada.' }));

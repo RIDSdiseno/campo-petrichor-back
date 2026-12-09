@@ -103,6 +103,10 @@ try {
   const nu = await req('/admin/users', { method: 'POST', body: { username: 'ventas1', name: 'Vendedor Prueba', role: 'vendedor', password: 'Vendedor-2026' } });
   t('crear usuario vendedor → 201', nu.s === 201);
   t('auditoría registra acciones', (await req('/admin/audit')).j.length > 5);
+  // Bitácora (admin)
+  t('bitácora: fecha inválida → 400', (await req('/bitacora', { method: 'POST', body: { fecha: '2024-02-30', actividades: 'Riego' } })).s === 400);
+  const bitAdm = await req('/bitacora', { method: 'POST', body: { fecha: '2024-02-07', encargado: 'Enrique Ahumada', actividades: 'Cosecha y Armado de Canastas (27)' } });
+  t('bitácora: admin crea entrada → 201', bitAdm.s === 201 && bitAdm.j.origen === 'manual');
   // Sesión del vendedor
   const adm2 = await req('/admin/users', { method: 'POST', body: { username: 'adm2', name: 'Admin Sin SII', role: 'admin', password: 'Admin2-2026x' } });
   t('bloquear SII a un administrador', (await req(`/admin/users/${adm2.j.id}`, { method: 'PUT', body: { name: 'Admin Sin SII', role: 'admin', active: true, sinSii: true } })).j.sinSii === true);
@@ -126,6 +130,12 @@ try {
   t('vendedor no registra compras → 403', (await req('/movs', { method: 'POST', body: { tipo: 'compra', fecha: '2026-12-01', docTipo: 0, total: 1000 } })).s === 403);
   t('vendedor registra venta sin documento → 201', (await req('/movs', { method: 'POST', body: { tipo: 'venta', fecha: '2026-12-01', docTipo: 0, total: 15000, categoria: 'Feria' } })).s === 201);
   t('vendedor no administra usuarios → 403', (await req('/admin/users')).s === 403);
+  const bitVen = await req('/bitacora', { method: 'POST', body: { fecha: '2025-05-13', encargado: 'Vendedor Prueba', actividades: 'Preparación de almácigos' } });
+  t('bitácora: vendedor escribe y edita lo suyo', bitVen.s === 201 && (await req(`/bitacora/${bitVen.j.id}`, { method: 'PUT', body: { fecha: '2025-05-13', actividades: 'Preparación de almácigos, desmalezado zanahorias' } })).s === 200);
+  const lsV = await req('/bitacora');
+  t('bitácora: vendedor ve todo, pero lo ajeno no es editable', lsV.j.total === 2 && lsV.j.items.find((e) => e.id === bitAdm.j.id)?.editable === false && lsV.j.items.find((e) => e.id === bitVen.j.id)?.editable === true);
+  t('bitácora: vendedor no edita ni borra lo ajeno → 403', (await req(`/bitacora/${bitAdm.j.id}`, { method: 'PUT', body: { fecha: '2024-02-07', actividades: 'x cambiado' } })).s === 403 && (await req(`/bitacora/${bitAdm.j.id}`, { method: 'DELETE' })).s === 403);
+  t('bitácora: vendedor no importa → 403', (await req('/bitacora/importar', { method: 'POST', body: { filas: [{ fecha: '2024-01-01', actividades: 'x' }] } })).s === 403);
   t('logout', (await req('/auth/logout', { method: 'POST' })).s === 200);
   const dm = await req('/auth/demo');
   t('acceso de prueba visible y funciona', dm.j.activo === true && (await req('/auth/login', { method: 'POST', body: { username: dm.j.usuario, password: dm.j.clave } })).s === 200 && (await req('/movs')).s === 200);
@@ -145,6 +155,17 @@ try {
   t('tienda: pedido → 201, precio del servidor (2 × $34.000)', ped.s === 201 && ped.j.total === 68000 && /^CP-\d{4}$/.test(ped.j.numero), JSON.stringify(ped.j));
   cookie = '';
   await req('/auth/login', { method: 'POST', body: { username: 'admin', password: 'NuevaClave-2026' } });
+  const filasCuaderno = [
+    { fecha: '2023-08-08', encargado: 'Enrique Ahumada', actividades: 'Repique tomates variedad tomks', fila: 4 },
+    { fecha: '2024-02-07', encargado: '', actividades: 'Cosecha y  armado de canastas (27)', fila: 36 },
+    { fecha: '08/0272024', actividades: 'Cosecha y Armado de Canastas (12)', fila: 37 },
+  ];
+  const im1 = await req('/bitacora/importar', { method: 'POST', body: { filas: filasCuaderno } });
+  t('bitácora: importa, salta repetidas y reporta fechas malas', im1.s === 200 && im1.j.nuevas === 1 && im1.j.repetidas === 1 && im1.j.invalidas[0]?.fila === 37, JSON.stringify(im1.j));
+  t('bitácora: reimportar no duplica', (await req('/bitacora/importar', { method: 'POST', body: { filas: filasCuaderno } })).j.nuevas === 0);
+  const lsA2 = await req('/bitacora?anio=2023&q=tomates');
+  t('bitácora: filtra por año y texto', lsA2.j.total === 1 && lsA2.j.items[0].origen === 'cuaderno' && lsA2.j.anios.join() === '2025,2024,2023');
+  t('bitácora: admin edita y borra entradas de otros', (await req(`/bitacora/${bitVen.j.id}`, { method: 'PUT', body: { fecha: '2025-05-13', actividades: 'Corregido por admin' } })).j.editadoPor === 'admin' && (await req(`/bitacora/${bitVen.j.id}`, { method: 'DELETE' })).s === 200 && (await req('/bitacora')).j.total === 2);
   const ords = await req('/admin/tienda/orders');
   t('tienda: admin ve el pedido', ords.s === 200 && ords.j[0].numero === ped.j.numero);
   const antes = (await req('/movs?tipo=venta')).j.count;

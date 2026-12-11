@@ -117,6 +117,40 @@ function proximosMeses(n, desdeYm) {
   const [y, m] = desdeYm.split('-').map(Number);
   return Array.from({ length: n }, (_, i) => new Date(Date.UTC(y, m - 1 + i, 1)).toISOString().slice(0, 7));
 }
+// ---- IVA mensual (como el F29): débito fiscal = IVA de las ventas, crédito fiscal = IVA de las compras, ambos con las
+// notas de crédito restadas. IVA neto = débito − crédito. Si es negativo queda como remanente y se descuenta en los meses
+// siguientes; el IVA por pagar es lo que queda después de usar ese remanente. Se calcula desde el primer mes con datos
+// para que el remanente arrastrado sea correcto (sin reajuste por UTM).
+function calcularIva(db, mesHoy) {
+  const porMes = new Map();
+  for (const m of db.movs) {
+    if (!m.fecha || !m.iva) continue; // solo documentos afectos: lo exento y lo vendido sin documento no generan IVA
+    const ym = ymDe(m.fecha);
+    if (!porMes.has(ym)) porMes.set(ym, { netoVentas: 0, netoCompras: 0, debito: 0, credito: 0 });
+    const x = porMes.get(ym);
+    const sg = signo(m.docTipo);
+    if (m.tipo === 'venta') { x.debito += sg * (m.iva || 0); x.netoVentas += sg * (m.neto || 0); }
+    else if (m.tipo === 'compra') { x.credito += sg * (m.iva || 0); x.netoCompras += sg * (m.neto || 0); }
+  }
+  const visibles = ultimosMeses(12, mesHoy);
+  const primero = [...porMes.keys(), visibles[0]].sort()[0];
+  const todos = [];
+  for (let ym = primero; ym <= mesHoy; ) { todos.push(ym); const [y, mo] = ym.split('-').map(Number); ym = new Date(Date.UTC(y, mo, 1)).toISOString().slice(0, 7); }
+  let remanente = 0;
+  const filas = todos.map((ym) => {
+    const x = porMes.get(ym) || { netoVentas: 0, netoCompras: 0, debito: 0, credito: 0 };
+    const ivaNeto = x.debito - x.credito;
+    const remanenteAnterior = remanente;
+    const porPagar = Math.max(0, ivaNeto - remanenteAnterior);
+    remanente = Math.max(0, remanenteAnterior - ivaNeto);
+    return { mes: ym, ...x, ivaNeto, remanenteAnterior, porPagar, remanente };
+  });
+  const meses = filas.filter((f) => visibles.includes(f.mes));
+  const actual = meses[meses.length - 1];
+  const anterior = meses[meses.length - 2];
+  return { tasa: 0.19, actual, anterior, meses };
+}
+
 function calcularTablero(tipo) {
   cfg();
   const db = getDb();
@@ -157,6 +191,7 @@ function calcularTablero(tipo) {
   const mesesConDatos = new Set(movs.filter((m) => m.fecha.startsWith(mesHoy.slice(0, 4))).map((m) => ymDe(m.fecha))).size;
   return {
     tipo, hoy, kpis: k,
+    iva: calcularIva(db, mesHoy),
     tramos: Object.entries(tramos).map(([clave, t]) => ({ clave, ...t, pct: k.total ? Math.round((t.monto / k.total) * 100) : 0 })),
     serie: serieMeses.map((ym) => serie[ym]),
     proyeccion: { vencido: vencidoProy, meses: proyMeses.map((ym) => proy[ym]) },

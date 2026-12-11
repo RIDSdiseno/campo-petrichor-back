@@ -347,6 +347,17 @@ try {
   const tb = await req('/finanzas/tablero?tipo=venta');
   t('tablero: tarjetas, 5 tramos, 12 meses y documentos', tb.s === 200 && tb.j.tramos.length === 5 && tb.j.serie.length === 12 && Array.isArray(tb.j.documentos) && tb.j.kpis.total === tb.j.documentos.reduce((a, x) => a + x.saldo, 0) && tb.j.kpis.total === tb.j.kpis.porVencer + tb.j.kpis.vencido, JSON.stringify(tb.j.kpis));
   t('tablero: el comprobante 48 cuenta como pagado, no por cobrar', !tb.j.documentos.some((x) => x.docTipo === 48) && tb.j.serie.find((x) => x.mes === '2026-01')?.pagado >= 2858900);
+  {
+    const iv = tb.j.iva;
+    const okFilas = iv && iv.meses.length === 12 && iv.meses.every((x, i) => x.ivaNeto === x.debito - x.credito && x.porPagar >= 0 && x.remanente >= 0
+      && x.porPagar - x.remanente === x.ivaNeto - x.remanenteAnterior && (i === 0 || x.remanenteAnterior === iv.meses[i - 1].remanente));
+    t('tablero: IVA mensual (débito − crédito, remanente arrastrado, por pagar ≥ 0)', okFilas && iv.actual.mes === tb.j.hoy.slice(0, 7), JSON.stringify(iv?.actual));
+    const mv = await req(`/movs?desde=${iv.meses[0].mes}-01`);
+    const lista = mv.j.items || mv.j;
+    const deb = (ym) => lista.filter((m) => m.tipo === 'venta' && m.fecha.startsWith(ym)).reduce((a, m) => a + (m.docTipo === 61 ? -1 : 1) * (m.iva || 0), 0);
+    const conVentas = iv.meses.filter((x) => x.debito);
+    t('tablero: IVA débito cuadra con los movimientos del mes', Array.isArray(lista) && conVentas.every((x) => x.debito === deb(x.mes)), JSON.stringify(conVentas.map((x) => [x.mes, x.debito, deb(x.mes)])));
+  }
   t('tablero: segunda consulta sale de caché', (await req('/finanzas/tablero?tipo=venta')).j.cache === true && (await req('/finanzas/tablero?tipo=venta&recalcular=1')).j.cache === false);
   // Privacidad
   const pb = await req('/admin/privacidad/buscar?q=prueba@ejemplo.cl');

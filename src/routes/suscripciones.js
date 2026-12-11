@@ -178,6 +178,19 @@ function crearPedido(s, cobro) {
     cliente: { ...s.cliente }, giftcard: null, giftcards: [], entrega: 'despacho', fechaEntrega: cobro.entrega, pago: 'tarjeta', nota: s.nota,
     consentimiento: s.consentimiento, historial: [{ estado: 'pagado', at: ahora, por: `suscripción ${s.numero} · autorización ${cobro.autorizacion}` }],
   };
+  // En la nube, los cobros del ambiente de pruebas de Transbank no son dinero real: el pedido queda pendiente y sin venta.
+  const enNube = process.env.NUBE === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+  if (enNube && oc.config().ambiente !== 'produccion') {
+    order.estado = 'pendiente';
+    order.prueba = true;
+    order.nota = `PRUEBA (Transbank ${oc.config().ambiente}): no se cobró dinero real. ${order.nota || ''}`.trim();
+    order.historial[0].estado = 'pendiente';
+    db.orders.push(order);
+    moverStockPedido(order, -1, 'suscripción');
+    cobro.pedido = numero;
+    audit(null, 'cobro_suscripcion_prueba', `${s.numero} ${numero} $${cobro.monto}`);
+    return;
+  }
   db.orders.push(order);
   moverStockPedido(order, -1, 'suscripción');
   registrarVentaPedido(order, 0, '', 'suscripción', 'credito');

@@ -25,7 +25,10 @@ export function config() {
 
 export function estadoPasarela() {
   const c = config();
-  const listo = c.ambiente !== 'produccion' || Boolean(c.comercio && c.tienda && c.apiKey);
+  const nube = process.env.NUBE === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+  // En la nube, con tarjetas de prueba cualquiera "pagaría" una suscripción: solo se abre en producción
+  // o si se permite explícitamente con TBK_PERMITIR_PRUEBAS=1 (los pedidos de prueba quedan marcados y sin venta).
+  const listo = c.ambiente === 'produccion' ? Boolean(c.comercio && c.tienda && c.apiKey) : (!nube || process.env.TBK_PERMITIR_PRUEBAS === '1');
   return { ambiente: c.ambiente, comercio: c.comercio, tienda: c.tienda, listo, formAction: c.ambiente === 'simulado' ? null : c.base };
 }
 

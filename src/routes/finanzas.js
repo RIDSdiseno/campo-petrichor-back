@@ -5,10 +5,16 @@ import crypto from 'node:crypto';
 import { z } from 'zod';
 import { getDb, save, newId, audit } from '../lib/store.js';
 import { requireAuth } from '../lib/auth.js';
-import { parse, zFecha, cleanRut, fmtRut, validRut, DOC_TIPOS, signo } from '../lib/validate.js';
+import { parse, zFecha, cleanRut, fmtRut, validRut, DOC_TIPOS, signo, waNumero } from '../lib/validate.js';
+import { enviarCorreo, correoActivo, remitente } from '../lib/correo.js';
 
 const r = Router();
 r.use(requireAuth('admin', 'contador'));
+
+// Clave de cliente/proveedor: RUT sin puntos ni guion, o los grupos BOLETAS / SIN-RUT.
+// Se valida porque se usa como clave de objeto (evita claves como __proto__).
+const contactoDe = (rutKey) => { const cf = getDb().contactosFin || {}; return Object.hasOwn(cf, rutKey) ? cf[rutKey] : {}; };
+const zRutKey = z.string().regex(/^(\d{7,8}[0-9K]|BOLETAS|SIN-RUT)$/, { error: 'Cliente no válido' });
 
 const hoyISO = () => new Date().toISOString().slice(0, 10);
 const addDias = (iso, d) => { const t = new Date(iso + 'T12:00:00'); t.setDate(t.getDate() + d); return t.toISOString().slice(0, 10); };
@@ -200,9 +206,9 @@ r.get('/terceros', (req, res) => {
     if (m.razonSocial && t.nombre !== m.razonSocial && k !== 'BOLETAS') t.nombre = m.razonSocial;
   }
   const out = [...map.values()].map((t) => {
-    const c = db.contactosFin[t.rutKey] || {};
+    const c = contactoDe(t.rutKey);
     const ult = db.gestiones.filter((g) => g.rutKey === t.rutKey).slice(-1)[0];
-    return { ...t, contacto: { nombre: c.nombre || '', telefono: c.telefono || '', correo: c.correo || '', plazo: c.plazo ?? null }, ultimaGestion: ult || null };
+    return { ...t, contacto: { nombre: c.nombre || '', telefono: c.telefono || '', correo: c.correo || '', plazo: c.plazo ?? null, noRecordar: !!c.noRecordar }, ultimaGestion: ult || null };
   });
   out.sort((a, b) => b.vencido - a.vencido || b.saldo - a.saldo);
   audit(req.user, 'ver_estado_cuenta_terceros', tipo);
@@ -212,12 +218,15 @@ r.get('/terceros', (req, res) => {
 
 r.put('/contactos/:rutKey', (req, res) => {
   cfg();
-  const d = parse(z.object({ nombre: z.string().trim().max(80).optional().default(''), telefono: z.string().trim().max(20).optional().default(''), correo: z.union([z.literal(''), z.email().max(120)]).optional().default(''), plazo: z.union([z.null(), z.coerce.number().int().min(0).max(365)]).optional().default(null) }), req.body, res);
+  const k = zRutKey.safeParse(String(req.params.rutKey));
+  if (!k.success) return res.status(400).json({ error: 'Cliente no válido.' });
+  const d = parse(z.object({ nombre: z.string().trim().max(80).optional().default(''), telefono: z.string().trim().max(20).optional().default(''), correo: z.union([z.literal(''), z.email().max(120)]).optional().default(''), plazo: z.union([z.null(), z.coerce.number().int().min(0).max(365)]).optional().default(null), noRecordar: z.boolean().optional().default(false) }), req.body, res);
   if (!d) return;
-  getDb().contactosFin[String(req.params.rutKey).slice(0, 20)] = d;
-  audit(req.user, 'contacto_cobranza', req.params.rutKey);
+  const db = getDb();
+  db.contactosFin[k.data] = { ...(Object.hasOwn(db.contactosFin, k.data) ? db.contactosFin[k.data] : {}), ...d };
+  audit(req.user, 'contacto_cobranza', k.data);
   save();
-  res.json(d);
+  res.json(db.contactosFin[k.data]);
 });
 
 // ---- Abonos (pagos parciales o totales)
@@ -270,7 +279,7 @@ r.get('/gestiones', (req, res) => {
 
 r.post('/gestiones', (req, res) => {
   cfg();
-  const d = parse(z.object({ rutKey: z.string().max(20), canal: z.enum(['whatsapp', 'correo', 'llamada', 'presencial', 'otro']), nota: z.string().trim().max(500).optional().default(''), compromiso: z.union([z.literal(''), zFecha]).optional().default('') }), req.body, res);
+  const d = parse(z.object({ rutKey: zRutKey, canal: z.enum(['whatsapp', 'correo', 'llamada', 'presencial', 'otro']), nota: z.string().trim().max(500).optional().default(''), compromiso: z.union([z.literal(''), zFecha]).optional().default('') }), req.body, res);
   if (!d) return;
   const g = { id: newId(), ...d, por: req.user.username, at: new Date().toISOString() };
   getDb().gestiones.push(g);
@@ -281,20 +290,243 @@ r.post('/gestiones', (req, res) => {
 
 const clp = (n) => '$' + Math.round(n).toLocaleString('es-CL');
 const fch = (iso) => iso.split('-').reverse().join('-');
-r.get('/cobranza/mensaje', (req, res) => {
-  cfg();
+// Mensaje de cobranza de un cliente (lo usan WhatsApp, el correo manual y los recordatorios automáticos).
+function mensajeCobranza(rutKey, etapa = '') {
   const db = getDb();
-  const rutKey = String(req.query.rutKey || '');
   const hoy = hoyISO();
   const docs = db.movs.filter((m) => m.tipo === 'venta' && claveTercero(m) === rutKey && saldo(m) > 0).map((m) => docOut(m, hoy)).sort((a, b) => a.vence.localeCompare(b.vence));
-  const c = db.contactosFin[rutKey] || {};
+  const c = contactoDe(rutKey);
   const nombre = c.nombre || docs[0]?.razonSocial || 'Estimado(a)';
   const total = docs.reduce((a, d) => a + d.saldo, 0);
   const lineas = docs.map((d) => `• ${d.doc} N° ${d.folio || 's/n'} del ${fch(d.fecha)}: ${clp(d.saldo)}${d.diasVencido ? ` (vencida hace ${d.diasVencido} días)` : ` (vence el ${fch(d.vence)})`}`);
   const t = db.meta.tienda || {};
   const pago = t.numeroCuenta ? `\n\nDatos para transferir: ${t.banco}, ${t.tipoCuenta} N° ${t.numeroCuenta}, a nombre de ${t.titular}, RUT ${t.rut}${t.correo ? `, comprobante a ${t.correo}` : ''}.` : '';
-  const texto = `Hola ${nombre}, te escribimos de Campo Petrichor. Según nuestros registros, tienes los siguientes documentos pendientes de pago:\n\n${lineas.join('\n')}\n\nTotal pendiente: ${clp(total)}.${pago}\n\nSi ya realizaste el pago, por favor envíanos el comprobante para registrarlo. ¡Muchas gracias!`;
-  res.json({ texto, asunto: `Documentos pendientes de pago · Campo Petrichor · ${clp(total)}`, telefono: c.telefono || '', correo: c.correo || '', total, docs: docs.length });
+  const intro = etapa === 'antes'
+    ? 'te recordamos que se acerca el vencimiento de los siguientes documentos'
+    : 'según nuestros registros, tienes los siguientes documentos pendientes de pago';
+  const texto = `Hola ${nombre}, te escribimos de Campo Petrichor: ${intro}:\n\n${lineas.join('\n')}\n\nTotal pendiente: ${clp(total)}.${pago}\n\nSi ya realizaste el pago, por favor envíanos el comprobante para registrarlo. ¡Muchas gracias!`;
+  const asunto = `${etapa === 'antes' ? 'Recordatorio de vencimiento' : 'Documentos pendientes de pago'} · Campo Petrichor · ${clp(total)}`;
+  return { texto, asunto, telefono: c.telefono || '', correo: c.correo || '', total, docs: docs.length, documentos: docs };
+}
+
+r.get('/cobranza/mensaje', (req, res) => {
+  cfg();
+  const m = mensajeCobranza(String(req.query.rutKey || ''));
+  res.json({ texto: m.texto, asunto: m.asunto, telefono: m.telefono, correo: m.correo, total: m.total, docs: m.docs });
+});
+
+// ---- Cobranza automática por correo
+// Cada documento por cobrar recibe como máximo un recordatorio por etapa: unos días antes de vencer y luego
+// al cumplir cada escalón de días vencido (por defecto 1, 7, 15 y 30). A cada cliente le llega un solo correo
+// por día con todos sus documentos pendientes. No se envía si el cliente no tiene correo, si se marcó
+// "no enviar recordatorios" o si tiene un compromiso de pago vigente.
+// canal: 'whatsapp' = por WhatsApp a quien tenga teléfono (botón con el mensaje listo) y por correo al resto;
+//        'correo'   = por correo a quien tenga correo y por WhatsApp al resto.
+const AUTO_DEF = { activo: false, hora: 9, diasAntes: 3, escalones: [1, 7, 15, 30], copia: '', canal: 'whatsapp' };
+function cfgAuto() {
+  const db = getDb();
+  cfg();
+  db.meta.cobranzaAuto = { ...AUTO_DEF, ...(db.meta.cobranzaAuto || {}) };
+  if (!db.cobranzaEnvios) db.cobranzaEnvios = [];
+  return db.meta.cobranzaAuto;
+}
+const hoyCL = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Santiago' }).format(new Date());
+const horaCL = () => Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Santiago', hour: '2-digit', hour12: false }).format(new Date()));
+
+// Qué etapa le toca hoy a un documento (o null). Si el servidor estuvo apagado, toma el último escalón alcanzado.
+function etapaDoc(m, c, hoy) {
+  const ya = new Set((m.recordatorios || []).map((x) => x.etapa));
+  const v = vence(m);
+  const vencido = diasEntre(v, hoy);
+  if (vencido > 0) {
+    const alcanzados = c.escalones.filter((e) => vencido >= e);
+    if (!alcanzados.length) return null;
+    const e = `v${Math.max(...alcanzados)}`;
+    return ya.has(e) ? null : e;
+  }
+  const faltan = -vencido;
+  if (c.diasAntes > 0 && faltan > 0 && faltan <= c.diasAntes && !ya.has('antes')) return 'antes';
+  return null;
+}
+
+// Clientes a los que corresponde enviar hoy (sin enviar nada).
+function planCobranza() {
+  const c = cfgAuto();
+  const db = getDb();
+  const hoy = hoyISO();
+  const porCliente = new Map();
+  for (const m of db.movs) {
+    if (m.tipo !== 'venta' || !m.rutKey || saldo(m) <= 0) continue;
+    const etapa = etapaDoc(m, c, hoy);
+    if (!etapa) continue;
+    if (!porCliente.has(m.rutKey)) porCliente.set(m.rutKey, []);
+    porCliente.get(m.rutKey).push({ m, etapa });
+  }
+  const plan = [];
+  for (const [rutKey, items] of porCliente) {
+    const contacto = contactoDe(rutKey);
+    const ultGestion = db.gestiones.filter((g) => g.rutKey === rutKey).slice(-1)[0];
+    const enviadoHoy = db.cobranzaEnvios.some((e) => e.rutKey === rutKey && e.ok && e.at.slice(0, 10) === new Date().toISOString().slice(0, 10));
+    const telefono = waNumero(contacto.telefono);
+    const canal = c.canal === 'correo' ? (contacto.correo ? 'correo' : telefono ? 'whatsapp' : '') : (telefono ? 'whatsapp' : contacto.correo ? 'correo' : '');
+    let omitir = '';
+    if (!canal) omitir = 'Sin teléfono ni correo de contacto';
+    else if (contacto.noRecordar) omitir = 'Marcado para no enviar recordatorios';
+    else if (ultGestion?.compromiso && ultGestion.compromiso >= hoy) omitir = `Compromiso de pago hasta ${fch(ultGestion.compromiso)}`;
+    else if (enviadoHoy) omitir = 'Ya se le envió un recordatorio hoy';
+    const etapa = items.some((x) => x.etapa !== 'antes') ? items.find((x) => x.etapa !== 'antes').etapa : 'antes';
+    plan.push({ rutKey, nombre: contacto.nombre || items[0].m.razonSocial || rutKey, correo: contacto.correo || '', telefono, canal, etapa, texto: canal === 'whatsapp' && !omitir ? mensajeCobranza(rutKey, etapa).texto : '', docs: items.map((x) => ({ id: x.m.id, folio: x.m.folio, etapa: x.etapa, saldo: saldo(x.m) })), omitir });
+  }
+  return plan.sort((a, b) => a.nombre.localeCompare(b.nombre));
+}
+
+function registrarEnvio({ rutKey, correo, asunto, etapa, total, docs, ok, error, por, canal = 'correo' }) {
+  const db = getDb();
+  cfgAuto();
+  const e = { id: newId(), at: new Date().toISOString(), canal, rutKey, correo, asunto, etapa, total, docs, ok, error: error || '', por };
+  db.cobranzaEnvios.push(e);
+  if (db.cobranzaEnvios.length > 3000) db.cobranzaEnvios.splice(0, db.cobranzaEnvios.length - 3000);
+  const nota = canal === 'whatsapp' ? 'Recordatorio por WhatsApp' : por === 'automático' ? 'Recordatorio automático' : 'Correo enviado desde el sistema';
+  if (ok) db.gestiones.push({ id: newId(), rutKey, canal, nota: `${nota}: ${asunto}`.slice(0, 500), compromiso: '', por, at: e.at });
+  return e;
+}
+
+let corriendo = false;
+export async function ejecutarCobranzaAuto({ usuario = 'automático', forzar = false } = {}) {
+  const c = cfgAuto();
+  if (corriendo) return { error: 'Ya hay un envío en curso.' };
+  if (!forzar && !c.activo) return { enviados: 0, omitidos: 0, errores: 0 };
+  if (!correoActivo()) return { error: 'El correo no está configurado en el servidor (SMTP).' };
+  corriendo = true;
+  const out = { enviados: 0, omitidos: 0, errores: 0, porWhatsapp: 0, detalle: [] };
+  try {
+    const db = getDb();
+    for (const p of planCobranza()) {
+      if (p.omitir) { out.omitidos++; out.detalle.push({ nombre: p.nombre, resultado: p.omitir }); continue; }
+      if (p.canal === 'whatsapp') { out.porWhatsapp++; out.detalle.push({ nombre: p.nombre, resultado: 'Pendiente por WhatsApp' }); continue; }
+      const msg = mensajeCobranza(p.rutKey, p.etapa);
+      const docs = msg.documentos.map((d) => d.folio || 's/n');
+      try {
+        await enviarCorreo({ para: p.correo, asunto: msg.asunto, texto: msg.texto, cc: c.copia });
+        const ahora = new Date().toISOString();
+        for (const d of p.docs) { const m = db.movs.find((x) => x.id === d.id); if (m) m.recordatorios = [...(m.recordatorios || []), { etapa: d.etapa, at: ahora }]; }
+        registrarEnvio({ rutKey: p.rutKey, correo: p.correo, asunto: msg.asunto, etapa: p.etapa, total: msg.total, docs, ok: true, por: usuario });
+        out.enviados++; out.detalle.push({ nombre: p.nombre, resultado: 'Enviado' });
+      } catch (e) {
+        registrarEnvio({ rutKey: p.rutKey, correo: p.correo, asunto: msg.asunto, etapa: p.etapa, total: msg.total, docs, ok: false, error: e.message, por: usuario });
+        out.errores++; out.detalle.push({ nombre: p.nombre, resultado: e.message });
+      }
+    }
+    c.ultimaEjecucion = { at: new Date().toISOString(), dia: hoyCL(), por: usuario, enviados: out.enviados, omitidos: out.omitidos, errores: out.errores, porWhatsapp: out.porWhatsapp };
+    audit({ username: usuario }, 'cobranza_automatica', `enviados ${out.enviados}, omitidos ${out.omitidos}, errores ${out.errores}`);
+    save();
+  } finally { corriendo = false; }
+  return out;
+}
+
+export function iniciarCobranzaAutomatica() {
+  const revisar = () => {
+    const c = cfgAuto();
+    if (!c.activo || !correoActivo() || corriendo) return;
+    if (horaCL() < c.hora || c.ultimaEjecucion?.dia === hoyCL()) return;
+    ejecutarCobranzaAuto().then((r) => { if (r.enviados || r.errores) console.log('[cobranza] Recordatorios:', JSON.stringify({ enviados: r.enviados, omitidos: r.omitidos, errores: r.errores })); }).catch((e) => console.error('[cobranza]', e.message));
+  };
+  setTimeout(revisar, 90_000).unref();
+  setInterval(revisar, 10 * 60_000).unref();
+}
+
+r.get('/cobranza/auto', (_req, res) => {
+  const c = cfgAuto();
+  res.json({ ...c, correoActivo: correoActivo(), remitente: remitente() });
+});
+
+r.put('/cobranza/auto', requireAuth('admin'), (req, res) => {
+  const d = parse(z.object({
+    activo: z.boolean(),
+    hora: z.coerce.number().int().min(6).max(21),
+    diasAntes: z.coerce.number().int().min(0).max(30),
+    escalones: z.array(z.coerce.number().int().min(1).max(365)).min(1).max(8),
+    canal: z.enum(['whatsapp', 'correo']).optional().default('whatsapp'),
+    copia: z.union([z.literal(''), z.email().max(120)]).optional().default(''),
+  }), req.body, res);
+  if (!d) return;
+  d.escalones = [...new Set(d.escalones)].sort((a, b) => a - b);
+  Object.assign(cfgAuto(), d);
+  audit(req.user, 'config_cobranza_auto', `canal=${d.canal} activo=${d.activo} hora=${d.hora} antes=${d.diasAntes} escalones=${d.escalones.join(',')}`);
+  save();
+  res.json({ ...cfgAuto(), correoActivo: correoActivo(), remitente: remitente() });
+});
+
+// Vista previa: a quién le llegaría el recordatorio hoy y por qué se omite a otros.
+r.get('/cobranza/auto/plan', (_req, res) => res.json(planCobranza()));
+
+r.post('/cobranza/auto/ejecutar', requireAuth('admin'), async (req, res, next) => {
+  try {
+    const r2 = await ejecutarCobranzaAuto({ usuario: req.user.username, forzar: true });
+    if (r2.error) return res.status(400).json(r2);
+    res.json(r2);
+  } catch (e) { next(e); }
+});
+
+// Envío inmediato del estado de cuenta a un cliente (desde su ficha).
+r.post('/cobranza/enviar', async (req, res, next) => {
+  try {
+    const d = parse(z.object({ rutKey: zRutKey }), req.body, res);
+    if (!d) return;
+    if (!correoActivo()) return res.status(400).json({ error: 'El correo no está configurado en el servidor (SMTP).' });
+    const msg = mensajeCobranza(d.rutKey);
+    if (!msg.docs) return res.status(400).json({ error: 'El cliente no tiene documentos pendientes.' });
+    if (!msg.correo) return res.status(400).json({ error: 'Agrega el correo del contacto antes de enviar.' });
+    const docs = msg.documentos.map((x) => x.folio || 's/n');
+    try {
+      await enviarCorreo({ para: msg.correo, asunto: msg.asunto, texto: msg.texto, cc: cfgAuto().copia });
+    } catch (e) {
+      registrarEnvio({ rutKey: d.rutKey, correo: msg.correo, asunto: msg.asunto, etapa: 'manual', total: msg.total, docs, ok: false, error: e.message, por: req.user.username });
+      save();
+      return res.status(502).json({ error: e.message });
+    }
+    const env = registrarEnvio({ rutKey: d.rutKey, correo: msg.correo, asunto: msg.asunto, etapa: 'manual', total: msg.total, docs, ok: true, por: req.user.username });
+    audit(req.user, 'cobranza_correo', d.rutKey);
+    save();
+    res.json(env);
+  } catch (e) { next(e); }
+});
+
+// WhatsApp (botón con el mensaje listo): se registra al abrirlo y los documentos quedan marcados en su etapa,
+// para que no vuelvan a aparecer en la lista del día.
+r.post('/cobranza/whatsapp', (req, res) => {
+  const d = parse(z.object({ rutKey: zRutKey }), req.body, res);
+  if (!d) return;
+  const db = getDb();
+  const p = planCobranza().find((x) => x.rutKey === d.rutKey);
+  const msg = mensajeCobranza(d.rutKey, p?.etapa || '');
+  if (!msg.docs) return res.status(400).json({ error: 'El cliente no tiene documentos pendientes.' });
+  const ahora = new Date().toISOString();
+  if (p && !p.omitir) for (const x of p.docs) { const m = db.movs.find((y) => y.id === x.id); if (m) m.recordatorios = [...(m.recordatorios || []), { etapa: x.etapa, at: ahora, canal: 'whatsapp' }]; }
+  const env = registrarEnvio({ rutKey: d.rutKey, correo: waNumero(msg.telefono), asunto: msg.asunto, etapa: p?.etapa || 'manual', total: msg.total, docs: msg.documentos.map((x) => x.folio || 's/n'), ok: true, por: req.user.username, canal: 'whatsapp' });
+  audit(req.user, 'cobranza_whatsapp', d.rutKey);
+  save();
+  res.json(env);
+});
+
+r.get('/cobranza/envios', (req, res) => {
+  cfgAuto();
+  const list = getDb().cobranzaEnvios.filter((e) => !req.query.rutKey || e.rutKey === req.query.rutKey);
+  res.json(list.slice(-300).reverse());
+});
+
+r.post('/cobranza/correo-prueba', requireAuth('admin'), async (req, res, next) => {
+  try {
+    const d = parse(z.object({ para: z.email().max(120) }), req.body, res);
+    if (!d) return;
+    await enviarCorreo({ para: d.para, asunto: 'Prueba de correo · Campo Petrichor', texto: 'Este es un correo de prueba del sistema de Campo Petrichor. Si lo recibiste, los recordatorios de cobranza pueden enviarse.' });
+    audit(req.user, 'correo_prueba', d.para);
+    save();
+    res.json({ ok: true });
+  } catch (e) {
+    if (e.message?.startsWith('El correo') || e.message?.startsWith('No se pudo') || e.message?.startsWith('El servidor')) return res.status(400).json({ error: e.message });
+    next(e);
+  }
 });
 
 // ---- Banco: cartola y conciliación
@@ -368,7 +600,7 @@ export function rutsEnReferencia(ref) {
   return [...ruts];
 }
 function combinacionExacta(docs, monto) {
-  const lista = docs.slice(0, 16);
+  const lista = docs.slice(0, 12); // 2^12 combinaciones como máximo por movimiento
   let mejor = null;
   for (let mask = 1; mask < 1 << lista.length; mask++) {
     let suma = 0; const el = [];

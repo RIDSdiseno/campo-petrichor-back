@@ -6,16 +6,26 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Variables: en local desde backend/.env; en Railway desde las variables del servicio.
 dotenv.config({ path: path.resolve(__dirname, '../.env'), quiet: true });
 
+// Modo nube (Railway): se niega a arrancar con configuraciones inseguras y fuerza HTTPS (cookie Secure + HSTS).
+const NUBE = process.env.NUBE === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
+if (NUBE) {
+  const fatal = [];
+  if (process.env.DEMO_ACCESO === '1') fatal.push('DEMO_ACCESO=1 (acceso de prueba con perfil administrador) no está permitido en la nube: pon DEMO_ACCESO=0.');
+  if (process.env.TBK_AMBIENTE === 'simulado') fatal.push('TBK_AMBIENTE=simulado no está permitido en la nube.');
+  if (process.env.SEED_DEMO === '1') fatal.push('SEED_DEMO=1 (datos ficticios) no está permitido en la nube.');
+  if (fatal.length) { for (const f of fatal) console.error('✘ ' + f); process.exit(1); }
+  process.env.HTTPS = '1';
+}
 const { default: express } = await import('express');
 const { default: helmet } = await import('helmet');
 const { default: rateLimit } = await import('express-rate-limit');
-const { initStore, purgeOld } = await import('./lib/store.js');
+const { initStore, purgeOld, estadoAlmacen, cerrarAlmacen } = await import('./lib/store.js');
 const { csrfGuard, sessionMiddleware } = await import('./lib/auth.js');
 const { seed, limpiarDemo } = await import('./seed.js');
 const { seedTienda, publicTienda, adminTienda } = await import('./routes/tienda.js');
 const { seedInventario } = await import('./routes/inventario.js');
 
-initStore();
+await initStore();
 seed();
 seedTienda();
 seedInventario();
@@ -28,9 +38,12 @@ const app = express();
 const LAN = process.env.LAN === '1';
 // Nube (Railway): escucha conexiones externas y confía en los proxies de delante (Netlify y el borde de Railway)
 // para conocer la IP real de cada visitante (límite de intentos, bloqueo y rate limit).
-const NUBE = process.env.NUBE === '1' || Boolean(process.env.RAILWAY_ENVIRONMENT);
 app.disable('x-powered-by');
 if (NUBE) app.set('trust proxy', Number(process.env.TRUST_PROXY ?? 2));
+// Con NETLIFY_SIGN_SECRET solo se aceptan peticiones que llegan por el proxy de Netlify (firmadas), y la IP del
+// visitante se toma de la cabecera que pone Netlify: así nadie puede falsear X-Forwarded-For entrando directo a Railway.
+const { firmaNetlify } = await import('./lib/proxy.js');
+app.use(firmaNetlify);
 
 // En modo LAN solo se aceptan IPs locales/privadas.
 if (LAN) {
@@ -62,7 +75,10 @@ app.use('/api', express.json({ limit: '1mb' }));
 app.use('/api', csrfGuard, sessionMiddleware);
 app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
 
-app.get('/api/health', (_req, res) => res.json({ ok: true, servicio: 'campo-petrichor', hora: new Date().toISOString() }));
+app.get('/api/health', async (_req, res) => {
+  const a = await estadoAlmacen();
+  res.status(a.ok ? 200 : 503).json({ ok: a.ok, servicio: 'campo-petrichor', almacenamiento: a.almacenamiento, hora: new Date().toISOString() });
+});
 app.use('/api/auth', (await import('./routes/auth.js')).default);
 app.use('/api/public', (await import('./routes/public.js')).default);
 app.use('/api/public/tienda', publicTienda);
@@ -70,7 +86,10 @@ app.use('/api/admin/tienda', adminTienda);
 app.use('/api/public/suscripciones', sus.publicSus);
 app.use('/api/admin/suscripciones', sus.adminSus);
 app.use('/api/inventario', (await import('./routes/inventario.js')).default);
-app.use('/api/finanzas', (await import('./routes/finanzas.js')).default);
+const finMod = await import('./routes/finanzas.js');
+finMod.iniciarCobranzaAutomatica();
+app.use('/api/finanzas', finMod.default);
+app.use('/api/facturacion', (await import('./routes/facturacion.js')).default);
 app.use('/api/movs', (await import('./routes/movs.js')).default);
 const siiMod = await import('./routes/sii.js');
 siiMod.iniciarSyncAutomatica();
@@ -91,6 +110,15 @@ app.use((err, _req, res, _next) => {
 const PORT = Number(process.env.PORT) || 3890;
 const HOST = NUBE || LAN ? '0.0.0.0' : '127.0.0.1';
 sus.iniciarCobrosAutomaticos();
-app.listen(PORT, HOST, () => {
+const servidor = app.listen(PORT, HOST, () => {
   console.log(`API de Campo Petrichor lista en http://${NUBE ? '0.0.0.0' : 'localhost'}:${PORT}${NUBE ? '  (modo nube)' : LAN ? '  (abierto a la red local)' : ''}`);
 });
+
+// Al apagar (nuevo despliegue en Railway): termina de guardar antes de salir.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.once(sig, () => {
+    servidor.close();
+    cerrarAlmacen().catch((e) => console.error('[datos]', e.message)).finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 10_000).unref();
+  });
+}

@@ -263,6 +263,7 @@ adminTienda.put('/giftcards/:codigo', requireAuth(), (req, res) => {
   if (!d) return;
   const g = getDb().giftcards.find((x) => x.codigo === req.params.codigo);
   if (!g) return res.status(404).json({ error: 'No encontrada.' });
+  if (d.estado === 'activa' && g.estado !== 'activa' && req.user.role !== 'admin') return res.status(403).json({ error: 'Solo un administrador puede reactivar una gift card canjeada o anulada.' });
   g.estado = d.estado;
   if (d.estado === 'canjeada') { g.canjeada = new Date().toISOString(); g.canjeadaPor = req.user.username; }
   audit(req.user, 'giftcard', `${g.codigo} → ${d.estado}`);

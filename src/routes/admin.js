@@ -109,14 +109,18 @@ function buscarTitular(q) {
   const solicitudes = db.contacts.filter((c) => hit(c.nombre, c.telefono, c.correo));
   const pedidos = (db.orders || []).filter((o) => hit(o.cliente.nombre, o.cliente.telefono, o.cliente.correo, o.cliente.rut));
   const contactosCobranza = Object.entries(db.contactosFin || {}).filter(([k, c]) => hit(k, c.nombre, c.telefono, c.correo)).map(([rutKey, c]) => ({ rutKey, ...c }));
-  const keys = new Set(contactosCobranza.map((c) => c.rutKey));
+  const clientesFacturacion = Object.entries(db.clientesFact || {}).filter(([k, c]) => hit(k, c.razonSocial, c.telefono, c.correo, c.rut)).map(([rutKey, c]) => ({ rutKey, ...c }));
+  const keys = new Set([...contactosCobranza.map((c) => c.rutKey), ...clientesFacturacion.map((c) => c.rutKey)]);
+  const correosCobranza = (db.cobranzaEnvios || []).filter((e) => keys.has(e.rutKey) || hit(e.correo));
+  const documentosFacturacion = (db.facturas || []).filter((x) => keys.has(x.cliente.rutKey) || hit(x.cliente.razonSocial, x.cliente.correo, x.cliente.telefono, x.cliente.rut))
+    .map((x) => ({ id: x.id, numero: x.numero, estado: x.estado, documento: x.docTipo, folio: x.folio, fecha: x.fecha, total: x.total, cliente: x.cliente }));
   const gestiones = (db.gestiones || []).filter((g) => keys.has(g.rutKey));
   const derechos = db.rights.filter((x) => hit(x.nombre, x.correo));
   const ventas = db.movs.filter((m) => m.rutKey && (keys.has(m.rutKey) || hit(m.rut))).map((m) => ({ fecha: m.fecha, documento: m.docTipo, folio: m.folio, total: m.total }));
   // Suscripciones: nunca se exporta el token de la tarjeta ni el del enlace de gestión.
   const suscripciones = (db.suscripciones || []).filter((x) => hit(x.cliente.nombre, x.cliente.telefono, x.cliente.correo, x.cliente.rut))
     .map(({ tbkUser, gestionHash, gestionTemp, inscripcionToken, username, ipHash, ...x }) => x);
-  return { solicitudes, pedidos, contactosCobranza, gestiones, derechos, ventas, suscripciones };
+  return { solicitudes, pedidos, contactosCobranza, gestiones, derechos, ventas, suscripciones, clientesFacturacion, correosCobranza, documentosFacturacion };
 }
 
 r.get('/privacidad/buscar', requireAuth('admin'), (req, res) => {
@@ -149,6 +153,14 @@ r.post('/privacidad/suprimir', requireAuth('admin'), (req, res) => {
   const ids = new Set(f.solicitudes.map((x) => x.id));
   db.contacts = db.contacts.filter((c) => !ids.has(c.id));
   for (const c of f.contactosCobranza) delete db.contactosFin[c.rutKey];
+  for (const c of f.clientesFacturacion) delete db.clientesFact[c.rutKey];
+  const eIds = new Set(f.correosCobranza.map((e) => e.id));
+  db.cobranzaEnvios = (db.cobranzaEnvios || []).filter((e) => !eIds.has(e.id));
+  // Facturación: los borradores se eliminan; en los emitidos o anulados se conservan los datos tributarios
+  // (RUT, razón social, giro, dirección) por obligación legal y se borran el correo y el teléfono.
+  const fIds = new Set(f.documentosFacturacion.map((x) => x.id));
+  db.facturas = (db.facturas || []).filter((x) => !(fIds.has(x.id) && x.estado === 'borrador'));
+  for (const x of db.facturas || []) if (fIds.has(x.id)) { x.cliente.correo = ''; x.cliente.telefono = ''; }
   const gIds = new Set(f.gestiones.map((g) => g.id));
   db.gestiones = (db.gestiones || []).filter((g) => !gIds.has(g.id));
   let anonimizados = 0, conservados = 0;

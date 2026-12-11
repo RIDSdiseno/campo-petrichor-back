@@ -17,8 +17,17 @@ export function validRut(rut) {
 
 export function fmtRut(rut) {
   const c = cleanRut(rut);
-  if (c.length < 2) return c;
+  if (c.length < 2 || c.length > 12) return c.slice(0, 20);
   return c.slice(0, -1).replace(/\B(?=(\d{3})+(?!\d))/g, '.') + '-' + c.slice(-1);
+}
+
+// Número para WhatsApp (formato internacional sin +). Celulares chilenos: 9 dígitos → 56 9XXXXXXXX.
+export function waNumero(tel) {
+  const d = String(tel || '').replace(/\D/g, '').slice(0, 15);
+  if (/^569\d{8}$/.test(d)) return d;
+  if (/^9\d{8}$/.test(d)) return '56' + d;
+  if (/^\d{8}$/.test(d)) return '569' + d;
+  return d.length >= 10 ? d : '';
 }
 
 export const zFecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, { error: 'Fecha inválida (AAAA-MM-DD)' });

@@ -9,7 +9,7 @@ r.get('/', requireAuth('admin', 'contador'), (req, res) => {
   const anio = /^\d{4}$/.test(req.query.anio || '') ? req.query.anio : String(new Date().getFullYear());
   const db = getDb();
   const meses = Array.from({ length: 12 }, (_, i) => ({ mes: i + 1, ventas: 0, compras: 0, netoVentas: 0, netoCompras: 0, ivaDebito: 0, ivaCredito: 0 }));
-  const categorias = {};
+  const categorias = Object.create(null);
   let pendCobrar = 0, pendPagar = 0;
   for (const m of db.movs) {
     const s = signo(m.docTipo);

@@ -63,7 +63,8 @@ r.get('/', requireAuth(), (req, res) => {
 
 r.get('/export', requireAuth('admin', 'contador'), (req, res) => {
   const list = filtrar(req.query, req.user);
-  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  // Texto que empieza con = + - @ se antepone con ' para que Excel no lo ejecute como fórmula (los números van tal cual).
+  const esc = (v) => { let s = String(v ?? ''); if (typeof v !== 'number' && /^[=+\-@\t\r]/.test(s)) s = "'" + s; return `"${s.replace(/"/g, '""')}"`; };
   const head = ['Tipo', 'Fecha', 'Documento', 'Folio', 'RUT', 'Razón social', 'Categoría', 'Detalle', 'Neto', 'Exento', 'IVA', 'Total', 'Medio de pago', 'Estado', 'Origen'];
   const rows = list.map((m) => [m.tipo, m.fecha, DOC_TIPOS[m.docTipo], m.folio, m.rut, m.razonSocial, m.categoria, m.detalle, m.neto * signo(m.docTipo), m.exento * signo(m.docTipo), m.iva * signo(m.docTipo), m.total * signo(m.docTipo), m.medioPago, m.estadoPago, m.origen].map(esc).join(';'));
   audit(req.user, 'exportar_csv', `${list.length} movimientos ${req.query.tipo || 'todos'}`);

@@ -41,7 +41,7 @@ const mock = http.createServer((rq, rs) => {
 const RAIZ = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const srv = spawn(process.execPath, [path.join(RAIZ, 'src/index.js')], {
   cwd: RAIZ,
-  env: { ...process.env, PORT: String(PORT), BASEAPI_URL: `http://127.0.0.1:${MOCK_PORT}`, BASEAPI_KEY: 'test-key', BASEAPI_PAUSA_MS: '10', SII_PAUSA_MS: '0', DATA_DIR: DATA, ADMIN_PASSWORD: 'Inicial-12345', SEED_DEMO: '1', LAN: '0', DATA_KEY: '', DEMO_ACCESO: '1', TBK_AMBIENTE: 'simulado' },
+  env: { ...process.env, PORT: String(PORT), BASEAPI_URL: `http://127.0.0.1:${MOCK_PORT}`, BASEAPI_KEY: 'test-key', BASEAPI_PAUSA_MS: '10', SII_PAUSA_MS: '0', DATA_DIR: DATA, ADMIN_PASSWORD: 'Inicial-12345', SEED_DEMO: '1', LAN: '0', DATA_KEY: '', DEMO_ACCESO: '1', TBK_AMBIENTE: 'simulado', SMTP_HOST: 'log', SMTP_FROM: 'Campo Petrichor <cobranza@ejemplo.cl>' },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
 let ok = 0, fail = 0;
@@ -100,6 +100,10 @@ try {
   t('cuadratura sin faltantes', cu2.j.ventas.soloSii.length === 0 && cu2.j.ventas.ok.length === 2);
   t('resumen (dashboard) 200', (await req('/dashboard?anio=2026')).s === 200);
   t('exportar CSV', (await req('/movs/export?tipo=venta')).s === 200);
+  const fx = await req('/movs', { method: 'POST', body: { tipo: 'venta', fecha: '2026-12-02', docTipo: 0, total: 1000, detalle: '=HYPERLINK("http://x")' } });
+  const csvx = await req('/movs/export?tipo=venta&q=hyperlink');
+  t('exportar CSV neutraliza fórmulas', typeof csvx.j === 'string' && csvx.j.includes(`"'=HYPERLINK`));
+  await req(`/movs/${fx.j.id}`, { method: 'DELETE' });
   const nu = await req('/admin/users', { method: 'POST', body: { username: 'ventas1', name: 'Vendedor Prueba', role: 'vendedor', password: 'Vendedor-2026' } });
   t('crear usuario vendedor → 201', nu.s === 201);
   t('auditoría registra acciones', (await req('/admin/audit')).j.length > 5);
@@ -130,6 +134,8 @@ try {
   t('vendedor no registra compras → 403', (await req('/movs', { method: 'POST', body: { tipo: 'compra', fecha: '2026-12-01', docTipo: 0, total: 1000 } })).s === 403);
   t('vendedor registra venta sin documento → 201', (await req('/movs', { method: 'POST', body: { tipo: 'venta', fecha: '2026-12-01', docTipo: 0, total: 15000, categoria: 'Feria' } })).s === 201);
   t('vendedor no administra usuarios → 403', (await req('/admin/users')).s === 403);
+  t('vendedor no ve facturación → 403', (await req('/facturacion')).s === 403 && (await req('/facturacion', { method: 'POST', body: {} })).s === 403);
+  t('vendedor no envía cobranza → 403', (await req('/finanzas/cobranza/enviar', { method: 'POST', body: { rutKey: '111111111' } })).s === 403);
   const bitVen = await req('/bitacora', { method: 'POST', body: { fecha: '2025-05-13', encargado: 'Vendedor Prueba', actividades: 'Preparación de almácigos' } });
   t('bitácora: vendedor escribe y edita lo suyo', bitVen.s === 201 && (await req(`/bitacora/${bitVen.j.id}`, { method: 'PUT', body: { fecha: '2025-05-13', actividades: 'Preparación de almácigos, desmalezado zanahorias' } })).s === 200);
   const lsV = await req('/bitacora');
@@ -140,10 +146,11 @@ try {
   const dm = await req('/auth/demo');
   t('acceso de prueba visible y funciona', dm.j.activo === true && (await req('/auth/login', { method: 'POST', body: { username: dm.j.usuario, password: dm.j.clave } })).s === 200 && (await req('/movs')).s === 200);
   await req('/auth/logout', { method: 'POST' });
-  const ra = await req('/auth/demo-login', { method: 'POST', body: { cuenta: 'admin' } });
-  t('ingreso rápido como admin (modo pruebas)', ra.s === 200 && ra.j.user.username === 'admin');
+  t('ingreso rápido como el admin real → 400 (solo cuenta demo)', (await req('/auth/demo-login', { method: 'POST', body: { cuenta: 'admin' } })).s === 400);
+  const ra = await req('/auth/demo-login', { method: 'POST', body: { cuenta: 'demo' } });
+  t('ingreso rápido con la cuenta demo (modo pruebas)', ra.s === 200 && ra.j.user.username === 'demo');
   await req('/auth/logout', { method: 'POST' });
-  t('ingreso rápido sin header CSRF → 403', (await req('/auth/demo-login', { method: 'POST', body: { cuenta: 'admin' }, csrf: false })).s === 403);
+  t('ingreso rápido sin header CSRF → 403', (await req('/auth/demo-login', { method: 'POST', body: { cuenta: 'demo' }, csrf: false })).s === 403);
   // Tienda
   const cat = await req('/public/tienda/products');
   t('tienda: catálogo con canastas y caja de vino', cat.s === 200 && cat.j.productos.some((p) => p.categoria === 'Canastas') && cat.j.productos.some((p) => p.categoria === 'Cajas de vino') && !cat.j.productos.some((p) => p.categoria === 'Vinos'));
@@ -173,6 +180,61 @@ try {
   const despues = (await req('/movs?tipo=venta')).j.count;
   t('tienda: marcar pagado registra la venta (boleta)', pg.s === 200 && despues === antes + 1 && !!pg.j.movId, JSON.stringify(pg.j.aviso));
   t('tienda: despachado no duplica la venta', (await req(`/admin/tienda/orders/${ords.j[0].id}`, { method: 'PUT', body: { estado: 'despachado' } })).s === 200 && (await req('/movs?tipo=venta')).j.count === despues);
+  // Facturación (etapa 1) y cobranza por correo
+  const cli = { rut: '11.111.111-1', razonSocial: 'Restaurante Ficticio SpA', giro: 'Restaurante', direccion: 'Av. Siempre Viva 742', comuna: 'Paine', correo: 'pagos@ficticio.cl', telefono: '+56 9 3333 3333' };
+  t('facturación: factura sin giro → 400', (await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-01', cliente: { ...cli, giro: '' }, items: [{ descripcion: 'Caja', cantidad: 1, precio: 1000 }] } })).s === 400);
+  t('facturación: RUT inválido → 400', (await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-01', cliente: { ...cli, rut: '11.111.111-2' }, items: [{ descripcion: 'Caja', cantidad: 1, precio: 1000 }] } })).s === 400);
+  const fb = await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-01', formaPago: 'credito', vence: '2026-11-20', cliente: cli, items: [{ descripcion: 'Canasta semanal', cantidad: 2, precio: 10000 }, { descripcion: 'Despacho', cantidad: 1, precio: 5000, exento: true }] } });
+  t('facturación: borrador con IVA y exento', fb.s === 201 && fb.j.estado === 'borrador' && fb.j.neto === 20000 && fb.j.iva === 3800 && fb.j.exento === 5000 && fb.j.total === 28800, JSON.stringify(fb.j));
+  const bol = await req('/facturacion', { method: 'POST', body: { docTipo: 39, fecha: '2026-11-02', formaPago: 'contado', cliente: {}, items: [{ descripcion: 'Caja de vino', cantidad: 1, precio: 11900 }] } });
+  t('facturación: boleta con IVA incluido', bol.s === 201 && bol.j.neto === 10000 && bol.j.iva === 1900 && bol.j.total === 11900);
+  t('facturación: editar borrador', (await req(`/facturacion/${bol.j.id}`, { method: 'PUT', body: { docTipo: 39, fecha: '2026-11-02', formaPago: 'contado', cliente: {}, items: [{ descripcion: 'Caja de vino', cantidad: 2, precio: 11900 }] } })).j.total === 23800);
+  t('facturación: eliminar borrador', (await req(`/facturacion/${bol.j.id}`, { method: 'DELETE' })).s === 200);
+  const em = await req(`/facturacion/${fb.j.id}/emitir`, { method: 'POST', body: { folio: '1001' } });
+  t('facturación: emitir registra la venta por cobrar', em.s === 200 && em.j.estado === 'emitida' && em.j.saldo === 28800 && !!em.j.movId, JSON.stringify(em.j));
+  const porCobrar = await req('/finanzas/documentos?tipo=venta&rutKey=111111111');
+  t('facturación: aparece en Por cobrar con su vencimiento', porCobrar.j.some((d) => d.folio === '1001' && d.saldo === 28800 && d.vence === '2026-11-20'));
+  t('facturación: no se edita ni elimina emitida', (await req(`/facturacion/${fb.j.id}`, { method: 'DELETE' })).s === 400 && (await req(`/facturacion/${fb.j.id}/emitir`, { method: 'POST', body: { folio: '1002' } })).s === 400);
+  const fb2 = await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-03', cliente: cli, items: [{ descripcion: 'Otra', cantidad: 1, precio: 1000 }] } });
+  t('facturación: folio repetido → 409', (await req(`/facturacion/${fb2.j.id}/emitir`, { method: 'POST', body: { folio: '1001' } })).s === 409);
+  t('facturación: autocompleta el cliente', (await req('/facturacion/clientes?q=ficticio')).j.some((c) => c.rutKey === '111111111' && c.giro === 'Restaurante'));
+  t('cobranza: el contacto toma el correo de la factura', (await req('/finanzas/terceros?tipo=venta')).j.find((x) => x.rutKey === '111111111')?.contacto.correo === 'pagos@ficticio.cl');
+  t('contactos: clave __proto__ rechazada', (await req('/finanzas/contactos/__proto__', { method: 'PUT', body: { nombre: 'x' } })).s === 400);
+  t('facturación: enviar por correo al cliente', (await req(`/facturacion/${fb.j.id}/enviar`, { method: 'POST', body: {} })).j.envios?.length === 1);
+  const envio = await req('/finanzas/cobranza/enviar', { method: 'POST', body: { rutKey: '111111111' } });
+  t('cobranza: envío manual por correo queda registrado', envio.s === 200 && envio.j.ok === true && (await req('/finanzas/gestiones?rutKey=111111111')).j.some((g) => g.canal === 'correo'), JSON.stringify(envio.j));
+  t('cobranza: config automática se guarda', (await req('/finanzas/cobranza/auto', { method: 'PUT', body: { activo: true, hora: 9, diasAntes: 3, escalones: [30, 1, 7, 7] } })).j.escalones.join() === '1,7,30');
+  const plan = await req('/finanzas/cobranza/auto/plan');
+  const plc = plan.j.find((p) => p.rutKey === '111111111');
+  t('cobranza: plan del día detecta la factura vencida (y omite a quien ya recibió correo hoy)', !!plc && plc.etapa.startsWith('v') && plc.omitir === 'Ya se le envió un recordatorio hoy', JSON.stringify(plan.j));
+  const fWa = await req('/facturacion/' + fb.j.id);
+  t('facturación: mensaje de WhatsApp listo con número chileno', fWa.j.whatsapp?.telefono === '56933333333' && fWa.j.whatsapp.texto.includes('N° 1001'), JSON.stringify(fWa.j.whatsapp));
+  t('facturación: registrar envío por WhatsApp', (await req(`/facturacion/${fb.j.id}/whatsapp`, { method: 'POST', body: {} })).j.envios.some((e) => e.canal === 'whatsapp'));
+  const cliB = { ...cli, rut: '22.222.222-2', razonSocial: 'Almacén Solo WhatsApp', correo: '' };
+  const fbB = await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-01', vence: '2026-11-05', cliente: cliB, items: [{ descripcion: 'Caja', cantidad: 1, precio: 10000 }] } });
+  await req(`/facturacion/${fbB.j.id}/emitir`, { method: 'POST', body: { folio: '1500' } });
+  const planB = (await req('/finanzas/cobranza/auto/plan')).j.find((p) => p.rutKey === '222222222');
+  t('cobranza: cliente con teléfono va por WhatsApp con mensaje listo', planB?.canal === 'whatsapp' && !planB.omitir && planB.texto.includes('1500'), JSON.stringify(planB));
+  t('cobranza: el envío automático no lo manda por correo', (await req('/finanzas/cobranza/auto/ejecutar', { method: 'POST', body: {} })).j.porWhatsapp >= 1);
+  const waB = await req('/finanzas/cobranza/whatsapp', { method: 'POST', body: { rutKey: '222222222' } });
+  t('cobranza: WhatsApp registrado y sale de la lista del día', waB.j.canal === 'whatsapp' && !(await req('/finanzas/cobranza/auto/plan')).j.some((p) => p.rutKey === '222222222' && !p.omitir));
+  const ej = await req('/finanzas/cobranza/auto/ejecutar', { method: 'POST', body: {} });
+  t('cobranza: ejecutar recordatorios', ej.s === 200 && typeof ej.j.enviados === 'number' && ej.j.errores === 0, JSON.stringify(ej.j));
+  const fb3 = await req('/facturacion', { method: 'POST', body: { docTipo: 33, fecha: '2026-11-04', cliente: cli, items: [{ descripcion: 'Error de folio', cantidad: 1, precio: 2000 }] } });
+  await req(`/facturacion/${fb3.j.id}/emitir`, { method: 'POST', body: { folio: '1003' } });
+  t('facturación: reabrir un folio mal ingresado quita la venta', (await req(`/facturacion/${fb3.j.id}/reabrir`, { method: 'POST', body: {} })).j.estado === 'borrador' && !(await req('/finanzas/documentos?tipo=venta&estado=todos&rutKey=111111111')).j.some((d) => d.folio === '1003'));
+  t('facturación: anular emitida exige nota de crédito', (await req(`/facturacion/${fb.j.id}/anular`, { method: 'POST', body: { motivo: 'Error en precio' } })).s === 400);
+  const an = await req(`/facturacion/${fb.j.id}/anular`, { method: 'POST', body: { motivo: 'Error en precio', folioNC: '501' } });
+  t('facturación: anular con NC deja saldo 0', an.s === 200 && an.j.estado === 'anulada' && an.j.saldo === 0 && !(await req('/finanzas/documentos?tipo=venta&rutKey=111111111')).j.some((d) => d.folio === '1001'), JSON.stringify(an.j));
+  const gcF = cat.j.productos.find((p) => p.slug === 'giftcard-cosecha-y-vino-2');
+  const pedF = await req('/public/tienda/orders', { method: 'POST', body: { items: [{ id: gcF.id, qty: 1 }], nombre: 'Cliente Ficticio', telefono: '+56 9 2222 2222', pago: 'whatsapp', consentimiento: true, gcPara: 'Persona Ficticia', rut: '11.111.111-1' } });
+  const oF = (await req('/admin/tienda/orders')).j.find((o) => o.numero === pedF.j.numero);
+  const dp = await req('/facturacion/desde-pedido', { method: 'POST', body: { pedidoId: oF.id, docTipo: 39 } });
+  t('facturación: boleta desde pedido con el mismo total', dp.s === 201 && dp.j.total === pedF.j.total && dp.j.pedido === pedF.j.numero, JSON.stringify(dp.j));
+  t('facturación: no duplica el borrador del pedido', (await req('/facturacion/desde-pedido', { method: 'POST', body: { pedidoId: oF.id, docTipo: 39 } })).s === 409);
+  await req(`/facturacion/${dp.j.id}/emitir`, { method: 'POST', body: { folio: '88900', estadoPago: 'pagado' } });
+  const nVentas = (await req('/movs?tipo=venta')).j.count;
+  t('facturación: al marcar pagado el pedido facturado no duplica la venta', (await req(`/admin/tienda/orders/${oF.id}`, { method: 'PUT', body: { estado: 'pagado' } })).s === 200 && (await req('/movs?tipo=venta')).j.count === nVentas);
   const prods = await req('/admin/tienda/products');
   const caja = prods.j.productos.find((p) => p.slug === 'caja-cabernet-6');
   t('tienda: editar stock de producto', (await req(`/admin/tienda/products/${caja.id}`, { method: 'PUT', body: { ...caja, stock: 1 } })).s === 200);
@@ -330,7 +392,21 @@ try {
   t('suscripción: cancelada no se puede reanudar', (await g('/gestion/accion', { method: 'POST', body: { accion: 'reanudar' } })).s === 400);
   const pbS = await req('/admin/privacidad/buscar?q=sus@ejemplo.cl');
   t('privacidad: incluye suscripciones sin tokens', pbS.j.resumen.suscripciones === 1 && !JSON.stringify(pbS.j).includes('gestionHash'));
-  t('archivo de datos cifrado (sin texto plano)', !fs.readFileSync(path.join(DATA, 'db.enc')).toString('latin1').includes('Cliente Ficticio'));
+  const { verificarJwt } = await import('../src/lib/proxy.js');
+  const crypto = await import('node:crypto');
+  const jwt = (pay, sec) => { const e = (o) => Buffer.from(JSON.stringify(o)).toString('base64url'); const h = `${e({ alg: 'HS256', typ: 'JWT' })}.${e(pay)}`; return `${h}.${crypto.createHmac('sha256', sec).update(h).digest('base64url')}`; };
+  t('proxy: firma de Netlify válida se acepta', !!verificarJwt(jwt({ iss: 'netlify', site_url: 'x' }, 'secreto-1'), 'secreto-1'));
+  t('proxy: firma con otro secreto o emisor se rechaza', !verificarJwt(jwt({ iss: 'netlify' }, 'otro'), 'secreto-1') && !verificarJwt(jwt({ iss: 'yo' }, 'secreto-1'), 'secreto-1') && !verificarJwt('a.b.c', 'secreto-1'));
+  if (process.env.DATABASE_URL) {
+    await new Promise((r) => setTimeout(r, 300)); // deja terminar el último guardado
+    const { default: pg } = await import('pg');
+    const c = new pg.Client({ connectionString: process.env.DATABASE_URL });
+    await c.connect();
+    const fila = (await c.query('SELECT data FROM petrichor_db WHERE id = 1')).rows[0];
+    const resp = (await c.query('SELECT count(*)::int AS n FROM petrichor_respaldos')).rows[0].n;
+    await c.end();
+    t('postgres: base cifrada (sin texto plano) y respaldo del día', !!fila && !fila.data.toString('latin1').includes('Cliente Ficticio') && resp === 1);
+  } else t('archivo de datos cifrado (sin texto plano)', !fs.readFileSync(path.join(DATA, 'db.enc')).toString('latin1').includes('Cliente Ficticio'));
 } catch (e) {
   fail++; console.error(e);
 } finally {

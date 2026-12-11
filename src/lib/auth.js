@@ -1,8 +1,16 @@
 import crypto from 'node:crypto';
 import { getDb } from './store.js';
 
-const sessions = new Map(); // sid -> { userId, last }
-const fails = new Map();    // usuario -> { n, until }
+const sessions = new Map(); // sid -> { userId, last, created }
+const fails = new Map();    // usuario|ip -> { n, until, at }
+const MAX_SESION = 12 * 3600_000;
+// Hash señuelo: el login tarda lo mismo exista o no el usuario (evita adivinar usuarios por el tiempo de respuesta).
+export const HASH_SENUELO = `scrypt$${'0'.repeat(32)}$${'0'.repeat(128)}`;
+setInterval(() => {
+  const ahora = Date.now();
+  for (const [sid, s] of sessions) if (ahora - s.last > idleMs() || ahora - s.created > MAX_SESION) sessions.delete(sid);
+  for (const [k, f] of fails) if (f.until < ahora && ahora - f.at > 3600_000) fails.delete(k);
+}, 10 * 60_000).unref();
 const idleMs = () => (Number(process.env.SESSION_IDLE_MIN) || 30) * 60_000;
 
 export function hashPassword(pw) {
@@ -36,7 +44,7 @@ export function sessionMiddleware(req, _res, next) {
   const sid = parseCookies(req.headers.cookie).sid;
   const s = sid && sessions.get(sid);
   if (s) {
-    if (Date.now() - s.last > idleMs()) sessions.delete(sid);
+    if (Date.now() - s.last > idleMs() || Date.now() - (s.created || 0) > MAX_SESION) sessions.delete(sid);
     else {
       const u = getDb().users.find((x) => x.id === s.userId && x.active !== false);
       if (u) { s.last = Date.now(); req.user = u; req.sid = sid; req.rapido = !!s.rapido && process.env.DEMO_ACCESO === '1'; } else sessions.delete(sid);
@@ -45,9 +53,10 @@ export function sessionMiddleware(req, _res, next) {
   next();
 }
 
-export function createSession(res, user, rapido = false) {
+export function createSession(res, user, rapido = false, anterior) {
+  if (anterior) sessions.delete(anterior); // evita fijación de sesión
   const sid = crypto.randomBytes(32).toString('base64url');
-  sessions.set(sid, { userId: user.id, last: Date.now(), rapido });
+  sessions.set(sid, { userId: user.id, last: Date.now(), created: Date.now(), rapido });
   res.setHeader('Set-Cookie', cookie(sid, 12 * 3600));
 }
 
@@ -74,17 +83,21 @@ export const requireAuth = (...roles) => (req, res, next) => {
   next();
 };
 
-export function isLocked(username) {
-  const f = fails.get(username);
+// El bloqueo es por usuario y por IP: un tercero no puede dejar fuera al administrador fallando su clave desde otra IP.
+const claveFallo = (username, ip) => `${username}|${ip || ''}`;
+export function isLocked(username, ip) {
+  const f = fails.get(claveFallo(username, ip));
   return f && f.until > Date.now() ? Math.ceil((f.until - Date.now()) / 60000) : 0;
 }
-export function registerFail(username) {
-  const f = fails.get(username) || { n: 0, until: 0 };
-  f.n += 1;
+export function registerFail(username, ip) {
+  const k = claveFallo(username, ip);
+  const f = fails.get(k) || { n: 0, until: 0, at: 0 };
+  f.n += 1; f.at = Date.now();
   if (f.n >= 5) { f.until = Date.now() + 15 * 60_000; f.n = 0; }
-  fails.set(username, f);
+  fails.set(k, f);
+  if (fails.size > 20000) fails.delete(fails.keys().next().value);
 }
-export const clearFails = (username) => fails.delete(username);
+export const clearFails = (username, ip) => fails.delete(claveFallo(username, ip));
 
 export const publicUser = (u, rapido = false) => ({ id: u.id, username: u.username, name: u.name, role: u.role, sinSii: !!u.sinSii, mustChange: !!u.mustChange && !rapido });
 

@@ -20,8 +20,11 @@ export function seed() {
     const issue = passwordIssue(pw);
     if (!adm) console.log('[inicio] ADMIN_RESET: no existe el usuario admin (se creará con ADMIN_PASSWORD).');
     else if (issue) console.log(`[inicio] ADMIN_RESET ignorado: ADMIN_PASSWORD no sirve (${issue})`);
-    else {
+    else if (db.meta.adminResetHuella === crypto.createHash('sha256').update(db.meta.ipSalt + pw).digest('hex')) {
+      console.warn('[inicio] ADMIN_RESET sigue definido pero esa clave ya se aplicó: no se vuelve a restablecer. Quita ADMIN_RESET de las variables.');
+    } else {
       Object.assign(adm, { pass: hashPassword(pw), mustChange: true, active: true });
+      db.meta.adminResetHuella = crypto.createHash('sha256').update(db.meta.ipSalt + pw).digest('hex');
       audit({ username: 'sistema' }, 'admin_clave_restablecida', 'ADMIN_RESET=1 al iniciar');
       console.log('[inicio] ADMIN_RESET: clave del usuario admin restablecida a ADMIN_PASSWORD. Quita ADMIN_RESET de las variables.');
     }
@@ -31,7 +34,7 @@ export function seed() {
   if (process.env.DEMO_ACCESO === '1') {
     if (!demo) db.users.push({ id: newId(), username: DEMO.usuario, name: 'Usuario de prueba', role: 'admin', pass: hashPassword(DEMO.clave), mustChange: false, active: true, demo: true, createdAt: new Date().toISOString() });
     else Object.assign(demo, { active: true, mustChange: false, pass: hashPassword(DEMO.clave) });
-    console.log(`[inicio] Acceso de prueba ACTIVO: ${DEMO.usuario} / ${DEMO.clave} (apágalo con DEMO_ACCESO=0 antes de publicar).`);
+    console.log(`[inicio] Acceso de prueba ACTIVO: usuario ${DEMO.usuario} (apágalo con DEMO_ACCESO=0 antes de publicar).`);
   } else if (demo && demo.active) {
     demo.active = false;
     console.log('[inicio] Acceso de prueba desactivado.');
@@ -42,7 +45,7 @@ export function seed() {
     if (!process.env.ADMIN_PASSWORD) {
       const f = path.join(dataDir(), 'ADMIN_INICIAL.txt');
       try { fs.writeFileSync(f, `usuario: admin\nclave: ${pass}\n(se pide cambiarla al entrar; borra este archivo después)\n`, { mode: 0o600 }); } catch { /* sin acceso */ }
-      console.log(`[inicio] Usuario admin creado. Clave inicial: ${pass}`);
+      console.log(`[inicio] Usuario admin creado. Clave inicial guardada en ${f} (bórralo tras el primer ingreso).`);
     } else console.log('[inicio] Usuario admin creado con la clave de ADMIN_PASSWORD (.env).');
   }
   if (process.env.SEED_DEMO === '1' && !db.meta.demoSeeded) {
